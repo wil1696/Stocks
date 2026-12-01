@@ -96,6 +96,7 @@ Required env vars:
 | `save_fundamentals.py` | Pulls income, balance, cash flow, snapshot from yfinance → Supabase. Same resilience profile as `fetch_stocks.py`. |
 | `sector_stats.py` | Computes descriptive stats per (GICS sector × metric) over the latest snapshots → Supabase `sector_statistics`. numpy only; `--dry-run` / `--sector`. See "Stage 2a" below. |
 | `company_ranks.py` | Empirical percentile rank of each company vs its GICS-sector peers (0–100, 100 = best) → Supabase `company_ranks`. Reuses `sector_stats` loaders. |
+| `backtest_rules.py` | Point-in-time backtest of the rule filter from Supabase history (45d/75d reporting lag). `--validate`, `--lookback 2`, `--variants`, `--drop-rules`, `--size` (returns/drawdowns by point-in-time market-cap rank). |
 | `rule_engine.py` | Applies 11 Buffett-inspired pass/fail rules (sector-aware exemptions) → Supabase `rule_results`; classifies each company shortlist/watchlist/rejected. numpy/pandas only; `--dry-run` / `--tickers` / `--limit` / `--sector`. See "Stage 2b" below. |
 | `fundamentals.py` | `FundamentalsExtractor` — fetches and transforms fundamentals for one ticker. |
 | `universe.py` | Shared helper: `load_active_tickers()`, `add_universe_args()`, `resolve_tickers()`. The single entry point both pipelines use to decide which tickers to process. |
@@ -148,6 +149,7 @@ Migrations (run in order against Supabase):
 - `migrations/008_create_sector_statistics.sql` — `sector_statistics` (Stage 2a)
 - `migrations/009_create_company_ranks.sql` — `company_ranks` (Stage 2a)
 - `migrations/010_create_rule_results.sql` — `rule_results` + RLS/anon SELECT (Stage 2b)
+- `migrations/011_rule_results_missing_data.sql` — adds `missing_count`, `missing_rules`, `category_note` to `rule_results`
 
 `companies.exchange` exists from migration 001 but is intentionally left NULL
 for seeded rows — nothing downstream reads it. Backfill only if expanding
@@ -298,6 +300,17 @@ batch via `MAX(calculated_at)`).
 
 **Categorisation:** `pass_pct = passed / applicable`; `== 1.0 → shortlist`,
 `≥ 0.80 → watchlist`, else `rejected`.
+
+**Shortlist gates** (migration 011). A sector-exempt NULL is excluded by design, but
+a missing-data NULL was never tested and must not be a free pass. A company at
+100% is held back to **watchlist** (reason in `category_note`) when it has
+< `MIN_APPLICABLE_FOR_SHORTLIST` (8) applicable rules — in practice every
+Financial (5 of 11) until they get their own rules — or is missing data on ≥ 2
+rules or on any valuation rule (3.1/3.2). `missing_rules` lists the missing-data
+rules for every company. `rule_engine.write_rows` drops the new columns (with a
+warning) if 011 isn't applied yet, so the daily refresh doesn't break. Backtest
+(`backtest_rules.py --lookback 2 --variants`, "sin gates" row): the gates moved
+the 12m shortlist excess from −17.5pp to −7.7pp.
 
 **Sector exemptions** (`RULE_NOT_APPLICABLE_FOR_SECTOR`): Financials are exempt
 from 1.3, 1.4, 2.1, 2.2, 3.1, 3.2 (banks use ROE/P&B, debt is the product, no

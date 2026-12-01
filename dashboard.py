@@ -1844,6 +1844,10 @@ def load_rule_results() -> pd.DataFrame:
     df["pass_pct"]         = pd.to_numeric(df["pass_pct"], errors="coerce")
     df["passed_count"]     = pd.to_numeric(df["passed_count"], errors="coerce").astype(int)
     df["applicable_count"] = pd.to_numeric(df["applicable_count"], errors="coerce").astype(int)
+    # Migration 011 columns — absent on batches written before it.
+    for col in ("missing_rules", "category_note"):
+        if col not in df.columns:
+            df[col] = None
 
     # company_name isn't persisted in rule_results (the spec's schema omits it) —
     # join it from companies, falling back to the ticker when a name is missing.
@@ -1887,6 +1891,9 @@ def _rules_table(sub: pd.DataFrame, show_failed: bool = False,
     disp["Pass %"]  = (sub["pass_pct"] * 100).round(0).values
     if show_failed:
         disp["Failed rules"] = [", ".join(_failed_rule_ids(r)) for _, r in sub.iterrows()]
+    disp["No data"] = sub["missing_rules"].fillna("").str.replace(",", ", ").values
+    if sub["category_note"].notna().any():
+        disp["Held back"] = sub["category_note"].fillna("").values
     return disp
 
 
@@ -2018,7 +2025,9 @@ def _diag_pass_rates(df: pd.DataFrame) -> None:
 
 def _diag_marginal(df: pd.DataFrame) -> None:
     """D2 — shortlist size if each rule alone were removed (others still applied)."""
-    elig = df[df["applicable_count"] > 0]
+    # Companies held back by a shortlist gate (too few rules / missing data) can't
+    # join the shortlist by dropping a rule, so they're left out of the counts.
+    elig = df[(df["applicable_count"] > 0) & df["category_note"].isna()]
     fsets = [set(_failed_rule_ids(r)) for _, r in elig.iterrows()]
     base = sum(1 for fs in fsets if not fs)            # current shortlist size
 
@@ -2144,7 +2153,11 @@ with tab8:
         with sub_b:
             st.caption("Companies passing 80–99% of applicable rules. The **Failed "
                        "rules** column flags what's holding each back — often a single "
-                       "valuation rule (great company, currently expensive).")
+                       "valuation rule (great company, currently expensive). Also here: "
+                       "companies that passed everything they were tested on but are "
+                       "**held back** — fewer than 8 evaluable rules (Financials, graded "
+                       "on 5 of 11) or missing data on 2+ rules or on a valuation rule. "
+                       "**No data** lists rules that couldn't be computed (≠ sector-exempt).")
             _category_panel(
                 rr_f, "watchlist", show_failed=True, key="watchlist", colcfg=colcfg,
                 empty_msg="No companies in the 80–99% band (in the current filter).")

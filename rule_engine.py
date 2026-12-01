@@ -19,6 +19,15 @@ Design (see CLAUDE.md "Stage 2b"):
         pass_pct == 1.0   → shortlist
         pass_pct >= 0.80  → watchlist
         else              → rejected
+  - Shortlist gates (migration 011): sector exemption and missing data are both
+    NULL, but they are not the same thing. An exempt rule is excluded by design;
+    a missing rule was never tested, so it must not hand out a free pass. A
+    company that passes everything it was tested on is still demoted to
+    watchlist (with category_note explaining why) when:
+        - it has fewer than MIN_APPLICABLE_FOR_SHORTLIST applicable rules
+          (in practice: Financials, graded on 5 of 11 until they get own rules);
+        - it is missing data on >= MAX_MISSING_FOR_SHORTLIST rules; or
+        - it is missing data on any valuation rule (VALUATION_RULES).
 
 Data conventions verified against Supabase (2026-05-30), some of which differ
 from a naive reading of the spec — see inline notes:
@@ -88,6 +97,11 @@ RULE_NOT_APPLICABLE_FOR_SECTOR: dict[str, list[str]] = {
 
 # Categorisation thresholds.
 WATCHLIST_THRESHOLD = 0.80
+
+# Shortlist gates — see the module docstring.
+MIN_APPLICABLE_FOR_SHORTLIST = 8
+MAX_MISSING_FOR_SHORTLIST = 2
+VALUATION_RULES = ("3.1", "3.2")
 
 # Snapshot columns the rules read (besides ticker).
 SNAPSHOT_COLS = [
@@ -466,21 +480,50 @@ def evaluate(c: Ctx, exempt_counts: dict, missing_counts: dict) -> dict[str, Opt
     return results
 
 
-def categorise(results: dict[str, Optional[bool]]) -> tuple[int, int, Optional[float], str]:
-    """(passed_count, applicable_count, pass_pct, category) over the active rules."""
+def missing_rules(results: dict[str, Optional[bool]], sector: Optional[str],
+                  not_applicable: tuple[str, ...] = ()) -> list[str]:
+    """Active rules that came back None for lack of DATA — i.e. not deferred, not
+    sector-exempt, and not deliberately switched off (`not_applicable`)."""
+    return [rid for rid in ACTIVE_RULE_IDS
+            if results[rid] is None and rid not in not_applicable
+            and sector not in RULE_NOT_APPLICABLE_FOR_SECTOR.get(rid, [])]
+
+
+def shortlist_gate(applicable_count: int, missing: list[str]) -> Optional[str]:
+    """Reason a would-be shortlist company is held back to watchlist, else None."""
+    reasons = []
+    if applicable_count < MIN_APPLICABLE_FOR_SHORTLIST:
+        reasons.append(f"pocas reglas evaluables ({applicable_count} < "
+                       f"{MIN_APPLICABLE_FOR_SHORTLIST})")
+    if len(missing) >= MAX_MISSING_FOR_SHORTLIST:
+        reasons.append(f"datos incompletos en {len(missing)} reglas ({', '.join(missing)})")
+    elif any(r in VALUATION_RULES for r in missing):
+        reasons.append(f"sin dato de valuación ({', '.join(missing)})")
+    return "; ".join(reasons) or None
+
+
+def categorise(results: dict[str, Optional[bool]], sector: Optional[str] = None,
+               not_applicable: tuple[str, ...] = ()
+               ) -> tuple[int, int, Optional[float], str, list[str], Optional[str]]:
+    """(passed_count, applicable_count, pass_pct, category, missing_rules,
+    category_note) over the active rules. category_note is set only when a
+    shortlist gate demoted the company to watchlist."""
     applicable = [results[rid] for rid in ACTIVE_RULE_IDS if results[rid] is not None]
     applicable_count = len(applicable)
     passed_count = sum(1 for v in applicable if v)
+    missing = missing_rules(results, sector, not_applicable)
     if applicable_count == 0:
-        return 0, 0, None, "rejected"
+        return 0, 0, None, "rejected", missing, None
     pass_pct = passed_count / applicable_count
+    note = None
     if pass_pct >= 1.0:
-        category = "shortlist"
+        note = shortlist_gate(applicable_count, missing)
+        category = "watchlist" if note else "shortlist"
     elif pass_pct >= WATCHLIST_THRESHOLD:
         category = "watchlist"
     else:
         category = "rejected"
-    return passed_count, applicable_count, round(pass_pct, 4), category
+    return passed_count, applicable_count, round(pass_pct, 4), category, missing, note
 
 
 def build_results(tickers: Optional[list[str]] = None) -> tuple[pd.DataFrame, dict, dict]:
@@ -513,7 +556,7 @@ def build_results(tickers: Optional[list[str]] = None) -> tuple[pd.DataFrame, di
         c = Ctx(snaps[t], inc_a.get(t, []), inc_q.get(t, []),
                 bal_a.get(t, []), cf_a.get(t, []), cf_q.get(t, []), medians)
         results = evaluate(c, exempt_counts, missing_counts)
-        passed, applicable, pass_pct, category = categorise(results)
+        passed, applicable, pass_pct, category, missing, note = categorise(results, c.sector)
         row = {
             "ticker": t,
             "company_name": c.snap.get("company_name"),
@@ -522,6 +565,9 @@ def build_results(tickers: Optional[list[str]] = None) -> tuple[pd.DataFrame, di
             "passed_count": passed,
             "applicable_count": applicable,
             "pass_pct": pass_pct,
+            "missing_count": len(missing),
+            "missing_rules": ",".join(missing) or None,
+            "category_note": note,
         }
         for rid in RULE_IDS:
             row[RULE_COL[rid]] = results[rid]
@@ -545,12 +591,26 @@ def write_rows(df: pd.DataFrame, calculated_at: str) -> None:
             "passed_count": int(r["passed_count"]),
             "applicable_count": int(r["applicable_count"]),
             "pass_pct": None if pd.isna(r["pass_pct"]) else float(r["pass_pct"]),
+            "missing_count": int(r["missing_count"]),
+            "missing_rules": r["missing_rules"],
+            "category_note": r["category_note"],
             "calculated_at": calculated_at,
         }
         for rid in RULE_IDS:
             v = r[RULE_COL[rid]]
             row[RULE_COL[rid]] = None if pd.isna(v) else bool(v)
         rows.append(row)
+
+    # Until migration 011 is applied the new columns don't exist: insert without
+    # them (the categories already include the gates) rather than break the
+    # daily refresh.
+    new_cols = ("missing_count", "missing_rules", "category_note")
+    try:
+        client.table("rule_results").select(",".join(new_cols)).limit(1).execute()
+    except Exception:
+        print("  ⚠  rule_results lacks missing_count/missing_rules/category_note — "
+              "apply migrations/011_rule_results_missing_data.sql. Writing without them.")
+        rows = [{k: v for k, v in r.items() if k not in new_cols} for r in rows]
 
     BATCH = 500
     for i in range(0, len(rows), BATCH):
@@ -608,11 +668,14 @@ def print_summary(df: pd.DataFrame, exempt_counts: dict, missing_counts: dict) -
         tail = ("   [" + ", ".join(flags) + "]") if flags else ""
         print(f"    {rid:>3} {label:<28} {rate}  ({passed}/{applicable} pass){tail}")
 
-    # Flag any shortlisted company that cleared an unusually small rule set.
-    thin = df[(df["category"] == "shortlist") & (df["applicable_count"] < 5)]
-    if not thin.empty:
-        print(f"\n  ⚠  {len(thin)} shortlisted on <5 applicable rules (data-thin — verify): "
-              f"{', '.join(thin['ticker'].tolist()[:10])}")
+    # Companies that passed every rule they were tested on but were held back.
+    held = df[df["category_note"].notna()]
+    if not held.empty:
+        n_fin = int((held["sector"] == "Financials").sum())
+        print(f"\n  Held back to watchlist by the shortlist gates: {len(held)} "
+              f"({n_fin} Financials)")
+        for _, r in held[held["sector"] != "Financials"].iterrows():
+            print(f"    {r['ticker']:<6} {r['category_note']}")
 
 
 # ── Entry point ─────────────────────────────────────────────────────────────────
