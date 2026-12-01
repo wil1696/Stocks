@@ -69,6 +69,13 @@ POSITIVE_ONLY = {"pe_ratio", "ev_ebitda", "ev_revenue", "pb_ratio", "debt_ebitda
 
 MIN_RELIABLE_SAMPLE = 10   # below this, stats are noisy — logged as a warning
 
+# The universe spans several indices (companies.index_name), but the peer
+# yardstick is always the S&P 500: sector statistics, the rule-engine medians and
+# the percentile ranks are computed over S&P 500 members only, and companies from
+# other indices (S&P 400…) are measured against them. Keeps the S&P 500 results
+# unchanged when the universe grows.
+BENCHMARK_INDEX = "sp500"
+
 
 # ── Supabase helpers ───────────────────────────────────────────────────────────
 def fetch_all(table: str, cols: str) -> list[dict]:
@@ -82,6 +89,18 @@ def fetch_all(table: str, cols: str) -> list[dict]:
         if len(batch) < step:
             return rows
         start += step
+
+
+def load_companies(cols: str = "ticker,company_name,sector,is_active") -> list[dict]:
+    """companies rows with index_name; rows predating migration 012 (or a DB
+    without the column) are treated as BENCHMARK_INDEX members."""
+    try:
+        rows = fetch_all("companies", cols + ",index_name")
+    except Exception:
+        rows = fetch_all("companies", cols)
+    for r in rows:
+        r["index_name"] = r.get("index_name") or BENCHMARK_INDEX
+    return rows
 
 
 def load_latest_snapshots() -> pd.DataFrame:
@@ -98,9 +117,9 @@ def load_latest_snapshots() -> pd.DataFrame:
             .drop_duplicates(subset="ticker", keep="first"))
 
     # Attach GICS sector from companies (active universe only)
-    comps = pd.DataFrame(fetch_all("companies", "ticker,sector,is_active"))
+    comps = pd.DataFrame(load_companies("ticker,sector,is_active"))
     comps = comps[comps["is_active"] == True]                    # noqa: E712
-    comps = comps[comps["sector"].notna()][["ticker", "sector"]]
+    comps = comps[comps["sector"].notna()][["ticker", "sector", "index_name"]]
     df = df.merge(comps, on="ticker", how="inner")
 
     # Coerce metric inputs to numeric (PostgREST may hand back strings)
@@ -211,6 +230,11 @@ def main(argv: list[str] | None = None) -> None:
         print("  No snapshot data found — run save_fundamentals.py first.")
         return
     df = add_derived_metrics(df)
+    n_all = len(df)
+    df = df[df["index_name"] == BENCHMARK_INDEX]
+    if len(df) < n_all:
+        print(f"  Benchmark = {BENCHMARK_INDEX}: {len(df)} of {n_all} companies "
+              "(other indices are ranked against these stats, not part of them)")
 
     if args.sector and args.sector not in set(df["sector"]):
         print(f"  Unknown sector '{args.sector}'. Available: {sorted(df['sector'].unique())}")

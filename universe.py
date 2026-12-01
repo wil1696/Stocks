@@ -32,6 +32,7 @@ def load_active_tickers(
     only: Iterable[str] | None = None,
     limit: int | None = None,
     sector: str | None = None,
+    index: str | None = None,
 ) -> list[str]:
     """
     Return the list of tickers the pipeline should process.
@@ -42,6 +43,7 @@ def load_active_tickers(
            uppercased and de-duplicated). Useful for testing a known subset.
     limit : cap the result to the first N tickers (after ordering by ticker).
     sector : restrict to one GICS sector ("Information Technology" etc).
+    index : restrict to one index ("sp500" | "sp400"; companies.index_name).
 
     The DB query always filters is_active=TRUE so deactivated tickers are
     excluded.
@@ -49,15 +51,22 @@ def load_active_tickers(
     if only:
         return _normalize(only)
 
-    query = _client.table("companies").select("ticker").eq("is_active", True)
-    if sector:
-        query = query.eq("sector", sector)
-    query = query.order("ticker")
-    if limit:
-        query = query.limit(limit)
-
-    res = query.execute()
-    return [row["ticker"] for row in (res.data or [])]
+    # Paginate: PostgREST caps a response at 1000 rows and the universe
+    # (S&P 500 + 400) is close to that.
+    out: list[str] = []
+    start, step = 0, 1000
+    while True:
+        query = _client.table("companies").select("ticker").eq("is_active", True)
+        if sector:
+            query = query.eq("sector", sector)
+        if index:
+            query = query.eq("index_name", index)
+        batch = query.order("ticker").range(start, start + step - 1).execute().data or []
+        out += [row["ticker"] for row in batch]
+        if len(batch) < step or (limit and len(out) >= limit):
+            break
+        start += step
+    return out[:limit] if limit else out
 
 
 def _normalize(raw: Iterable[str]) -> list[str]:
@@ -98,6 +107,13 @@ def add_universe_args(parser: argparse.ArgumentParser) -> None:
         help='Restrict to one GICS sector (e.g. "Information Technology").',
     )
     parser.add_argument(
+        "--index",
+        type=str,
+        default=None,
+        choices=["sp500", "sp400"],
+        help="Restrict to one index (companies.index_name).",
+    )
+    parser.add_argument(
         "--no-resume",
         action="store_true",
         help="Disable resume — re-process tickers even if already up to date today.",
@@ -109,4 +125,5 @@ def resolve_tickers(args: argparse.Namespace) -> list[str]:
     explicit = None
     if args.tickers:
         explicit = [t for t in args.tickers.split(",") if t.strip()]
-    return load_active_tickers(only=explicit, limit=args.limit, sector=args.sector)
+    return load_active_tickers(only=explicit, limit=args.limit, sector=args.sector,
+                               index=getattr(args, "index", None))

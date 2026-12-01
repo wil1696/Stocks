@@ -2,8 +2,9 @@
 
 ## What this project is
 
-A personal stock analysis dashboard backed by the full S&P 500 universe. The
-data pipeline (prices + fundamentals) refreshes for ~500 tickers; the
+A personal stock analysis dashboard backed by the S&P 500 + S&P MidCap 400
+universe (~900 tickers, `companies.index_name`). The data pipeline (prices +
+fundamentals) refreshes for the whole universe; the
 Streamlit dashboard currently surfaces a curated 5 (AAPL, GOOGL, MSFT, AMZN,
 TSLA) — expanding the dashboard to the full universe is Stage 2.
 
@@ -37,15 +38,17 @@ Anthropic API. See "AI analysis pipeline" below.
 # Start the dashboard
 python3 -m streamlit run dashboard.py --server.port 8501 --server.headless true
 
-# Seed/refresh the companies universe from the S&P 500 (Wikipedia)
+# Seed/refresh the companies universe from the S&P 500 + S&P 400 (Wikipedia)
 python3 seed_universe.py --dry-run    # preview
-python3 seed_universe.py              # write
+python3 seed_universe.py              # write (both indices)
+python3 seed_universe.py --index sp400   # one index only
 
 # Refresh all data in Supabase (prices + fundamentals) for the active universe
 python3 refresh_all.py                          # full universe
 python3 refresh_all.py --limit 10               # smoke test
 python3 refresh_all.py --tickers AAPL,MSFT      # explicit subset
 python3 refresh_all.py --sector "Information Technology"
+python3 refresh_all.py --index sp400            # one index (companies.index_name)
 
 # Recompute sector statistics + percentile ranks standalone (also run by refresh_all,
 # steps 3–4). These always operate on the full universe, ignoring --tickers/--limit.
@@ -59,7 +62,7 @@ python3 verify_connection.py
 
 All pipeline scripts (`fetch_stocks.py`, `save_fundamentals.py`,
 `refresh_all.py`) share the same flags: `--tickers`, `--limit`, `--sector`,
-`--no-resume`. Resume is on by default — re-runs in the same day skip tickers
+`--index`, `--no-resume`. Resume is on by default — re-runs in the same day skip tickers
 that already have fresh data.
 
 Credentials live in `.env` (gitignored). Template: `.env.example`.
@@ -100,14 +103,14 @@ Required env vars:
 | `rule_engine.py` | Applies 11 Buffett-inspired pass/fail rules (sector-aware exemptions) → Supabase `rule_results`; classifies each company shortlist/watchlist/rejected. numpy/pandas only; `--dry-run` / `--tickers` / `--limit` / `--sector`. See "Stage 2b" below. |
 | `fundamentals.py` | `FundamentalsExtractor` — fetches and transforms fundamentals for one ticker. |
 | `universe.py` | Shared helper: `load_active_tickers()`, `add_universe_args()`, `resolve_tickers()`. The single entry point both pipelines use to decide which tickers to process. |
-| `seed_universe.py` | Pulls current S&P 500 from Wikipedia and upserts into `companies`. Soft-deletes dropped tickers (`is_active=FALSE`). Idempotent; run weekly. |
+| `seed_universe.py` | Pulls current S&P 500 + S&P 400 from Wikipedia and upserts into `companies` with `index_name`. Soft-deletes dropped tickers (`is_active=FALSE`) only within the seeded indices. Idempotent; run weekly. `--index sp500|sp400|all`. |
 | `verify_connection.py` | Quick Supabase connectivity check. |
 | `audit_fundamentals.py` | Read-only audit of snapshot metrics: TTM completeness, negative equity, units, outliers, rule 2.1 basis, plus reference tickers vs yfinance `.info`. |
 
 ### Utilities
 | File | Purpose |
 |---|---|
-| `fetch_sp500.py` | Fetches S&P 500 company list from Wikipedia. Returns ticker / name / sector / sub_industry / headquarters / date_added. |
+| `fetch_sp500.py` | `fetch_index("sp500"|"sp400")` — constituents from Wikipedia's `constituents` table. Returns ticker / name / sector / sub_industry / headquarters / date_added (None for S&P 400) / index_name. Needs `lxml`. |
 | `export_sp500_excel.py` | Exports S&P 500 data to Excel. |
 
 ### Config & CI
@@ -126,7 +129,7 @@ Tables created by `migrations/`:
 
 | Table | Description | Rows (approx) |
 |---|---|---|
-| `companies` | Universe — ticker, company_name, sector (GICS), sub_industry, date_added, is_active. Single source of truth for which tickers the pipeline processes. | ~503 |
+| `companies` | Universe — ticker, company_name, sector (GICS), sub_industry, date_added, index_name ('sp500'/'sp400'), is_active. Single source of truth for which tickers the pipeline processes. | ~903 |
 | `stock_prices` | Daily OHLCV — 5yr history per ticker | ~650,000 (full S&P 500) |
 | `income_statements` | Quarterly + annual P&L | ~6,000 |
 | `balance_sheets` | Quarterly + annual balance sheets | ~6,500 |
@@ -150,6 +153,7 @@ Migrations (run in order against Supabase):
 - `migrations/009_create_company_ranks.sql` — `company_ranks` (Stage 2a)
 - `migrations/010_create_rule_results.sql` — `rule_results` + RLS/anon SELECT (Stage 2b)
 - `migrations/011_rule_results_missing_data.sql` — adds `missing_count`, `missing_rules`, `category_note` to `rule_results`
+- `migrations/012_companies_index_name.sql` — adds `companies.index_name`, backfills 'sp500', reloads the PostgREST schema cache
 
 `companies.exchange` exists from migration 001 but is intentionally left NULL
 for seeded rows — nothing downstream reads it. Backfill only if expanding
@@ -235,6 +239,16 @@ ev_revenue, pb_ratio, dividend_yield, dividend_coverage`) + 2 derived on the fly
 (`earnings_yield = 1/pe_ratio` for pe>0; `p_ocf = market_cap/cfo_ttm` for cfo>0).
 
 **Key design decisions:**
+- **Benchmark = S&P 500 only** (`sector_stats.BENCHMARK_INDEX`). `sector_statistics`,
+  the rule-engine medians (incl. net debt/EBITDA) and the backtest medians use
+  S&P 500 members only; S&P 400 companies are ranked/judged against those S&P 500
+  peers (`company_ranks.rank_metric(sub, metric, peers)`). Chosen so the S&P 500
+  results don't move as the universe grows; note midcaps tend to be cheaper, so
+  they clear the valuation rules more easily against a large-cap yardstick.
+  Read `companies` via `sector_stats.load_companies()` (falls back to all-sp500
+  if `index_name` is missing).
+- **PostgREST returns ≤1000 rows per request** — every `companies` read paginates
+  (universe ~900 and growing).
 - **Group on `companies.sector` (GICS naming)** — never `fundamentals_snapshot.sector`
   (yfinance naming); the two use different vocabularies. See gotchas below.
 - **Inverted ("lower is better") metrics** = `{pe_ratio, ev_ebitda, ev_revenue,
@@ -359,11 +373,11 @@ as Stage 2a — new tables aren't exposed to `anon` by default).
 
 ## Tickers tracked
 
-**Data pipeline:** the full active S&P 500 (~503 tickers), driven by the
+**Data pipeline:** the active S&P 500 + S&P MidCap 400 (~903 tickers), driven by the
 `companies` table where `is_active=TRUE`. There is no hardcoded ticker list in
 `fetch_stocks.py` or `save_fundamentals.py` — they read the universe via
 `universe.load_active_tickers()`. To add/remove tickers from the pipeline, run
-`python3 seed_universe.py` (re-syncs to the current S&P 500) or manually
+`python3 seed_universe.py` (re-syncs to the current S&P 500 + 400) or manually
 flip `companies.is_active` in Supabase.
 
 **Dashboard:** the ticker selectors read the same universe (active rows of

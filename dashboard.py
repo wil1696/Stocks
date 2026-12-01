@@ -85,16 +85,23 @@ def load_ticker_universe() -> dict[str, str]:
     data pipeline uses via universe.py), as {ticker: company name}.
     Falls back to FALLBACK_TICKERS if the table is empty or unreachable.
     """
+    rows: list[dict] = []
     try:
-        rows = (
-            get_client().table("companies")
-            .select("ticker, company_name, name")
-            .eq("is_active", True)
-            .order("ticker")
-            .limit(2000)
-            .execute()
-            .data
-        ) or []
+        start = 0
+        while True:                       # PostgREST caps responses at 1000 rows
+            batch = (
+                get_client().table("companies")
+                .select("ticker, company_name, name")
+                .eq("is_active", True)
+                .order("ticker")
+                .range(start, start + 999)
+                .execute()
+                .data
+            ) or []
+            rows += batch
+            if len(batch) < 1000:
+                break
+            start += 1000
     except Exception:
         rows = []
     universe = {r["ticker"]: (r.get("company_name") or r.get("name") or "") for r in rows}
@@ -1808,6 +1815,8 @@ RULE_CAT_COLOR = {
     "Valuation":  "#f0b429",
     "Trajectory": "#b794f4",
 }
+INDEX_LABELS = {"sp500": "S&P 500", "sp400": "S&P 400"}
+
 CATEGORY_BADGE = {
     "shortlist": ("✅", GREEN),
     "watchlist": ("👀", "#f0b429"),
@@ -1851,9 +1860,22 @@ def load_rule_results() -> pd.DataFrame:
 
     # company_name isn't persisted in rule_results (the spec's schema omits it) —
     # join it from companies, falling back to the ticker when a name is missing.
-    names = {c["ticker"]: c.get("company_name")
-             for c in cl.table("companies").select("ticker,company_name").execute().data}
+    comps, start = [], 0
+    while True:                           # PostgREST caps responses at 1000 rows
+        try:
+            batch = (cl.table("companies").select("ticker,company_name,index_name")
+                     .range(start, start + 999).execute().data or [])
+        except Exception:                 # before migration 012: no index_name
+            batch = (cl.table("companies").select("ticker,company_name")
+                     .range(start, start + 999).execute().data or [])
+        comps += batch
+        if len(batch) < 1000:
+            break
+        start += 1000
+    names = {c["ticker"]: c.get("company_name") for c in comps}
     df["company_name"] = df["ticker"].map(names).fillna(df["ticker"])
+    df["index_name"] = df["ticker"].map(
+        {c["ticker"]: c.get("index_name") for c in comps}).fillna("sp500")
     return df
 
 
@@ -1882,6 +1904,8 @@ def _rules_table(sub: pd.DataFrame, show_failed: bool = False,
     disp["Ticker"]  = sub["ticker"].values
     disp["Company"] = sub["company_name"].values
     disp["Sector"]  = sub["sector"].values
+    if sub["index_name"].nunique() > 1:
+        disp["Index"] = sub["index_name"].map(INDEX_LABELS).fillna(sub["index_name"]).values
     if show_category:
         disp["Category"] = sub["category"].values
     disp["Appl."]   = sub["applicable_count"].values
@@ -2118,13 +2142,20 @@ with tab8:
 
         # ── Filter: search by ticker/company + sector multiselect (applies to the
         #    list sub-tabs; the Diagnostics view always uses the full universe). ──
-        fc1, fc2 = st.columns([2, 3])
+        fc1, fc2, fc3 = st.columns([2, 3, 2])
         q = fc1.text_input("🔎 Search ticker or company", key="rules_search",
                            placeholder="e.g. AAPL or Apple").strip().lower()
         all_sectors = sorted(rr["sector"].dropna().unique())
         picked = fc2.multiselect("Filter by sector", all_sectors, default=[],
                                  key="rules_sector")
+        all_idx = sorted(rr["index_name"].dropna().unique())
+        picked_idx = fc3.multiselect("Index", all_idx, default=[], key="rules_index",
+                                     format_func=lambda i: INDEX_LABELS.get(i, i),
+                                     help="Every company is measured against S&P 500 "
+                                          "sector medians, whatever its index.")
         rr_f = rr
+        if picked_idx:
+            rr_f = rr_f[rr_f["index_name"].isin(picked_idx)]
         if q:
             rr_f = rr_f[rr_f["ticker"].str.lower().str.contains(q, na=False) |
                         rr_f["company_name"].str.lower().str.contains(q, na=False)]

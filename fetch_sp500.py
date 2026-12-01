@@ -1,7 +1,7 @@
 """
 fetch_sp500.py
-Fetches S&P 500 constituents from Wikipedia and groups them by GICS sector,
-aligned with the 11 sectors in the investment framework.
+Fetches S&P 500 (and S&P MidCap 400) constituents from Wikipedia and groups them
+by GICS sector, aligned with the 11 sectors in the investment framework.
 """
 
 import io
@@ -11,6 +11,8 @@ import yfinance as yf
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 SP500_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+SP400_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_400_companies"
+INDEX_URLS = {"sp500": SP500_URL, "sp400": SP400_URL}
 HEADERS   = {"User-Agent": "Mozilla/5.0 (compatible; research-script/1.0)"}
 
 SECTOR_ORDER = [
@@ -29,7 +31,13 @@ SECTOR_ORDER = [
 
 
 def fetch_sp500() -> pd.DataFrame:
-    html = requests.get(SP500_URL, headers=HEADERS, timeout=15).text
+    return fetch_index("sp500")
+
+
+def fetch_index(index_name: str) -> pd.DataFrame:
+    """Constituents of one index ("sp500" | "sp400") from its Wikipedia
+    'constituents' table. The S&P 400 page has no 'Date added' column → None."""
+    html = requests.get(INDEX_URLS[index_name], headers=HEADERS, timeout=15).text
     tables = pd.read_html(io.StringIO(html), attrs={"id": "constituents"})
     df = tables[0]
     df = df.rename(columns={
@@ -43,7 +51,11 @@ def fetch_sp500() -> pd.DataFrame:
         "Founded":              "founded",
     })
     df["ticker"] = df["ticker"].str.replace(".", "-", regex=False)
-    return df[["ticker", "name", "sector", "sub_industry", "headquarters", "date_added"]]
+    if "date_added" not in df.columns:
+        df["date_added"] = None
+    df["index_name"] = index_name
+    return df[["ticker", "name", "sector", "sub_industry", "headquarters", "date_added",
+               "index_name"]]
 
 
 def _get_market_cap(ticker: str) -> tuple[str, float | None]:

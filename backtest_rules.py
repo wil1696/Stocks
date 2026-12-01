@@ -41,7 +41,7 @@ import pandas as pd
 
 from rule_engine import (Ctx, RULE_COL, RULE_IDS, add_net_debt_ebitda_medians,
                          categorise, evaluate, _f)
-from sector_stats import client, fetch_all
+from sector_stats import BENCHMARK_INDEX, client, fetch_all, load_companies
 
 LAG_Q = 45     # days after quarter end before a 10-Q is assumed public
 LAG_A = 75     # days after fiscal year end before a 10-K is assumed public
@@ -199,6 +199,7 @@ def build_universe_at(d: date, lag_q: int, lag_a: int, S: dict, companies: dict,
 
         snap = {
             "ticker": t, "sector": comp["sector"], "company_name": comp.get("company_name"),
+            "index_name": comp["index_name"],
             "roic": roic, "operating_income_ttm": op, "interest_expense_ttm": ie,
             "ebitda_ttm": ebitda, "net_debt": net_debt, "total_debt": debt,
             "fcf_yield": (fcf / mcap) if (fcf is not None and mcap) else None,
@@ -212,10 +213,13 @@ def build_universe_at(d: date, lag_q: int, lag_a: int, S: dict, companies: dict,
 
 
 def sector_medians(uni: dict[str, dict]) -> dict[str, dict[str, float]]:
-    """Same cleaning as sector_stats: drop nulls; ev_ebitda positive-only."""
+    """Same cleaning as sector_stats: drop nulls; ev_ebitda positive-only; only
+    BENCHMARK_INDEX members set the medians."""
     vals: dict[tuple[str, str], list[float]] = defaultdict(list)
     for u in uni.values():
         s = u["snap"]
+        if s["index_name"] != BENCHMARK_INDEX:
+            continue
         for m in ("roic", "fcf_yield", "ev_ebitda", "revenue_cagr_3yr"):
             v = s.get(m)
             if v is None or (m == "ev_ebitda" and v <= 0):
@@ -264,7 +268,8 @@ def classify(uni: dict[str, dict], full_history_1_1: bool = True,
             res["1.4"] = None if c.sector == "Financials" else _short_1_4(u, lookback)
             res["4.2"] = _short_4_2(u, lookback)
         passed, appl, pct, cat, missing, note = categorise(res, c.sector)
-        row = {"ticker": t, "sector": c.sector, "category": cat,
+        row = {"ticker": t, "sector": c.sector, "index_name": u["snap"]["index_name"],
+               "category": cat,
                "passed": passed, "applicable": appl, "pass_pct": pct,
                "missing_rules": ",".join(missing) or None, "category_note": note}
         row.update({RULE_COL[r]: res[r] for r in RULE_IDS})
@@ -499,7 +504,7 @@ def main(argv=None) -> None:
          "cf": load_statements("cash_flows", CF_COLS)}
     for k in S:                                   # missing keys → empty lists
         S[k] = defaultdict(list, S[k])
-    companies = {c["ticker"]: c for c in fetch_all("companies", "ticker,company_name,sector,is_active")
+    companies = {c["ticker"]: c for c in load_companies()
                  if c.get("is_active") and c.get("sector")}
     now_snap: dict[str, dict] = {}
     for r in fetch_all("fundamentals_snapshot", "ticker,snapshot_date,market_cap"):

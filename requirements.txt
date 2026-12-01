@@ -6,3 +6,4 @@ supabase==2.28.0
 python-dotenv==1.2.1
 numpy==2.4.2
 anthropic>=0.40.0
+lxml               # pandas.read_html in fetch_sp500 / seed_universe

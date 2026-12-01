@@ -55,7 +55,7 @@ from typing import Optional
 
 import pandas as pd
 
-from sector_stats import client, fetch_all
+from sector_stats import BENCHMARK_INDEX, client, fetch_all, load_companies
 
 
 # ── Rule registry ──────────────────────────────────────────────────────────────
@@ -136,7 +136,7 @@ def load_snapshots() -> dict[str, dict]:
         if t not in latest or r["snapshot_date"] > latest[t]["snapshot_date"]:
             latest[t] = r
 
-    comps = {c["ticker"]: c for c in fetch_all("companies", "ticker,company_name,sector,is_active")
+    comps = {c["ticker"]: c for c in load_companies()
              if c.get("is_active") and c.get("sector")}
 
     out: dict[str, dict] = {}
@@ -144,7 +144,8 @@ def load_snapshots() -> dict[str, dict]:
         comp = comps.get(t)
         if not comp:
             continue   # no active companies row or null sector → can't sector-rank → skip
-        row = {"ticker": t, "sector": comp["sector"], "company_name": comp.get("company_name")}
+        row = {"ticker": t, "sector": comp["sector"], "company_name": comp.get("company_name"),
+               "index_name": comp["index_name"]}
         for c in SNAPSHOT_COLS:
             row[c] = _f(snap.get(c))
         out[t] = row
@@ -201,9 +202,12 @@ def add_net_debt_ebitda_medians(snaps: dict[str, dict],
     """Rule 2.1 compares NET debt/EBITDA, so its threshold must be the sector
     median of NET debt/EBITDA too (sector_statistics only has gross
     debt_ebitda). Computed here from the snapshots (EBITDA > 0; net-cash
-    companies included as negatives) and stored as medians[sector]['net_debt_ebitda']."""
+    companies included as negatives) and stored as medians[sector]['net_debt_ebitda'].
+    Like sector_statistics, only BENCHMARK_INDEX members set the median."""
     by_sector: dict[str, list[float]] = defaultdict(list)
     for s in snaps.values():
+        if s.get("index_name", BENCHMARK_INDEX) != BENCHMARK_INDEX:
+            continue
         nd, eb = s.get("net_debt"), s.get("ebitda_ttm")
         if nd is not None and eb is not None and eb > 0:
             by_sector[s["sector"]].append(nd / eb)

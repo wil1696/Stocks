@@ -33,12 +33,15 @@ import pandas as pd
 
 from sector_stats import (
     METRICS, POSITIVE_ONLY, client,
-    load_latest_snapshots, add_derived_metrics,
+    load_latest_snapshots, add_derived_metrics, BENCHMARK_INDEX,
 )
 
 
-def rank_metric(sub: pd.DataFrame, metric: str) -> list[tuple[str, float, float]]:
-    """Rank every company in one sector for one metric.
+def rank_metric(sub: pd.DataFrame, metric: str,
+                peers: Optional[pd.DataFrame] = None) -> list[tuple[str, float, float]]:
+    """Rank every company in one sector for one metric, against `peers` (default:
+    `sub` itself). In practice peers = the sector's BENCHMARK_INDEX members, so an
+    S&P 400 company's rank says where it would sit among S&P 500 peers.
 
     Returns (ticker, raw_value, percentile_rank) for each company that has a
     usable value. Companies with null (or, for inverted multiples, non-positive)
@@ -53,8 +56,13 @@ def rank_metric(sub: pd.DataFrame, metric: str) -> list[tuple[str, float, float]
     if valid.empty:
         return []
 
-    vals = valid.to_numpy(dtype=float)
+    p = s if peers is None else pd.to_numeric(peers[metric], errors="coerce")
+    if inverted:
+        p = p.where(p > 0)
+    vals = p.dropna().to_numpy(dtype=float)
     n = vals.size
+    if n == 0:
+        return []
 
     out: list[tuple[str, float, float]] = []
     for ticker, v in valid.items():
@@ -72,8 +80,9 @@ def build_rows(df: pd.DataFrame, calculated_at: str,
     sectors = [only_sector] if only_sector else sorted(df["sector"].unique())
     for sector in sectors:
         sub = df[df["sector"] == sector].set_index("ticker")
+        peers = sub[sub["index_name"] == BENCHMARK_INDEX]
         for metric in METRICS:
-            for ticker, raw_value, pct in rank_metric(sub, metric):
+            for ticker, raw_value, pct in rank_metric(sub, metric, peers):
                 rows.append({
                     "ticker":          ticker,
                     "metric_name":     metric,

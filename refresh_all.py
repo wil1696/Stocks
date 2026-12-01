@@ -7,7 +7,7 @@ Orchestrates the daily data refresh, in dependency order:
     4. company_ranks     (per-company percentile ranks within sector)
     5. rule_engine       (Buffett-inspired pass/fail rules → shortlist/watchlist)
 
-Universe-selection flags (--tickers / --limit / --sector / --no-resume) are
+Universe-selection flags (--tickers / --limit / --sector / --index / --no-resume) are
 forwarded to steps 1-2 so a single command can drive an end-to-end refresh over
 any subset of the universe. Steps 3-5 deliberately IGNORE those flags and always
 run over the full universe: a sector statistic, percentile rank, or rule result
@@ -84,6 +84,8 @@ def _rebuild_argv(args: argparse.Namespace) -> list[str]:
         out += ["--limit", str(args.limit)]
     if args.sector:
         out += ["--sector", args.sector]
+    if args.index:
+        out += ["--index", args.index]
     if args.no_resume:
         out += ["--no-resume"]
     return out
