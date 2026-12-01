@@ -64,15 +64,20 @@ class FundamentalsExtractor:
         "eps_diluted":      ["Diluted EPS"],
         "shares_basic":     ["Basic Average Shares"],
         "shares_diluted":   ["Diluted Average Shares"],
-        "interest_expense": ["Interest Expense", "Net Interest Income"],
+        # NOTE: "Net Interest Income" is deliberately NOT a fallback here — it is a
+        # different concept (a revenue line for banks). get_income_rows() derives
+        # interest expense from it only when it is negative (net interest expense).
+        "interest_expense": ["Interest Expense", "Interest Expense Non Operating"],
         "tax_rate":         ["Tax Rate For Calcs"],
         # Balance sheet
         "total_assets":         ["Total Assets"],
         "current_assets":       ["Current Assets"],
+        # Cash incl. short-term investments first — the standard basis for net
+        # debt / EV (e.g. AAPL, MSFT, TSLA hold most liquidity in ST investments).
         "cash":                 [
-            "Cash And Cash Equivalents",
             "Cash Cash Equivalents And Short Term Investments",
             "Cash And Short Term Investments",
+            "Cash And Cash Equivalents",
         ],
         "receivables":          ["Net Receivables", "Accounts Receivable", "Receivables"],
         "inventory":            ["Inventory"],
@@ -133,10 +138,29 @@ class FundamentalsExtractor:
         return None
 
     def _val(self, df: pd.DataFrame, key: str, col: int) -> Optional[float]:
-        row = self._get_row(df, key)
-        if row is None or col >= len(row):
+        """First non-null value at `col` across the row-name variants for `key`.
+        (A variant row can exist but be NaN for a given period — e.g. DUK's
+        "Common Stock Dividend Paid" — so fall through per value, not per row.)"""
+        if col >= len(df.columns):
             return None
-        return _to_float(row.iloc[col])
+        for name in self._ROWS.get(key, [key]):
+            if name in df.index:
+                v = _to_float(df.loc[name].iloc[col])
+                if v is not None:
+                    return v
+        return None
+
+    def _interest_expense(self, df: pd.DataFrame, col: int) -> Optional[float]:
+        """Interest expense, stored POSITIVE. Falls back to -Net Interest Income
+        only when that is negative (a net interest *expense*); a positive NII is
+        a bank's revenue, not an expense, so it yields None."""
+        ie = self._val(df, "interest_expense", col)
+        if ie is not None:
+            return abs(ie)
+        nii = self._val(df, "Net Interest Income", col)
+        if nii is not None and nii < 0:
+            return -nii
+        return None
 
     def _period_end(self, df: pd.DataFrame, col: int) -> Optional[str]:
         try:
@@ -211,7 +235,7 @@ class FundamentalsExtractor:
                 "eps_diluted":        self._val(df, "eps_diluted", i),
                 "shares_basic":       _to_int(self._val(df, "shares_basic", i)),
                 "shares_diluted":     _to_int(self._val(df, "shares_diluted", i)),
-                "interest_expense":   self._val(df, "interest_expense", i),
+                "interest_expense":   self._interest_expense(df, i),
                 "tax_rate":           self._val(df, "tax_rate", i),
             })
 
@@ -326,8 +350,15 @@ class FundamentalsExtractor:
         except Exception:
             info = {}
 
-        dividend_yield     = _to_float(info.get("dividendYield"))           # NEW
         dividend_per_share = _to_float(info.get("dividendRate"))            # NEW
+        # Stored in PERCENT. yfinance's info["dividendYield"] is inconsistent
+        # across tickers (some come back as decimals, e.g. EQR 0.0426), so derive
+        # it from the annual dividend rate / price when both are available.
+        _px = price or _to_float(info.get("regularMarketPrice"))
+        if dividend_per_share is not None and _px:
+            dividend_yield = dividend_per_share / _px * 100
+        else:
+            dividend_yield = _to_float(info.get("dividendYield"))
         sector             = info.get("sector") or info.get("sectorDisp")   # NEW
         currency           = info.get("currency", "USD")                    # NEW
         exchange           = info.get("exchange") or info.get("exchangeName") # NEW
@@ -342,9 +373,13 @@ class FundamentalsExtractor:
         # Annual income for revenue CAGR — need prior years
         annual_income = self.get_income_rows("annual")  # NEW
 
-        def ttm_sum(rows: list[dict], key: str, n: int = 4) -> Optional[float]:
-            vals = [r[key] for r in rows[:n] if r.get(key) is not None]
-            return sum(vals) if vals else None
+        def ttm_sum(rows: list[dict], key: str) -> Optional[float]:
+            """Sum of exactly 4 quarters. yfinance sometimes leaves one recent
+            quarter blank (e.g. AMZN/ABT/BAC); summing only the 3 present ones
+            understated TTM by ~25%. Use the 4 most recent non-null quarters
+            within the latest 5 periods (≈15 months); otherwise None."""
+            vals = [r[key] for r in rows[:5] if r.get(key) is not None]
+            return sum(vals[:4]) if len(vals) >= 4 else None
 
         def latest(rows: list[dict], key: str):
             for r in rows:
@@ -383,7 +418,10 @@ class FundamentalsExtractor:
         # ── Valuation multiples ───────────────────────────────────────────────
         pe        = _safe_div(market_cap, net_income_ttm)
         ps        = _safe_div(market_cap, revenue_ttm)
-        pb        = _safe_div(market_cap, equity_latest)
+        # Book equity <= 0 (heavy buybacks: MCD, SBUX, AZO, ...) makes P/B and
+        # ROE meaningless — store None rather than a negative ratio.
+        pos_equity = equity_latest if (equity_latest or 0) > 0 else None
+        pb        = _safe_div(market_cap, pos_equity)
         ev_ebitda = _safe_div(ev, ebitda_ttm)
         ev_rev    = _safe_div(ev, revenue_ttm)
         price_fcf = _safe_div(market_cap, fcf_ttm)
@@ -415,7 +453,7 @@ class FundamentalsExtractor:
         fcf_margin     = _safe_div(fcf_ttm, revenue_ttm)                    # NEW
 
         # ── Quality metrics ───────────────────────────────────────────────────
-        roe = _safe_div(net_income_ttm, equity_latest)
+        roe = _safe_div(net_income_ttm, pos_equity)
         roa = _safe_div(net_income_ttm, assets_latest)
 
         # ROIC = NOPAT / Invested Capital
@@ -424,11 +462,13 @@ class FundamentalsExtractor:
             invested_cap = None
             if equity_latest is not None and debt_latest is not None and cash_latest is not None:
                 invested_cap = equity_latest + debt_latest - cash_latest
-            if invested_cap:
+            if invested_cap is not None and invested_cap > 0:
                 nopat = op_income_ttm * (1 - tax_rate)
                 roic  = _safe_div(nopat, invested_cap)
 
-        fcf_conversion = _safe_div(fcf_ttm, net_income_ttm)
+        # FCF / net income is only meaningful for profitable companies.
+        fcf_conversion = (_safe_div(fcf_ttm, net_income_ttm)
+                          if (net_income_ttm or 0) > 0 else None)
 
         # ── Dividend coverage ratio ───────────────────────────────────────────
         # NEW: FCF / dividends paid — key metric for dividend sustainability

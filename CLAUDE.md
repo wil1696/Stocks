@@ -101,6 +101,7 @@ Required env vars:
 | `universe.py` | Shared helper: `load_active_tickers()`, `add_universe_args()`, `resolve_tickers()`. The single entry point both pipelines use to decide which tickers to process. |
 | `seed_universe.py` | Pulls current S&P 500 from Wikipedia and upserts into `companies`. Soft-deletes dropped tickers (`is_active=FALSE`). Idempotent; run weekly. |
 | `verify_connection.py` | Quick Supabase connectivity check. |
+| `audit_fundamentals.py` | Read-only audit of snapshot metrics: TTM completeness, negative equity, units, outliers, rule 2.1 basis, plus reference tickers vs yfinance `.info`. |
 
 ### Utilities
 | File | Purpose |
@@ -285,8 +286,11 @@ batch via `MAX(calculated_at)`).
 - **Quality:** 1.1 operating history (≥4 annual periods), 1.2 earnings
   consistency (3-of-4 positive), 1.3 ROIC hybrid (3yr-avg ≥ sector median AND
   ≥ 0.08), 1.4 gross-margin direction (latest ≥ t-3).
-- **Financial:** 2.1 net debt/EBITDA ≤ sector median × 1.25, 2.2 interest
-  coverage ≥ 5× (no debt → pass), 2.3 FCF consistency (3-of-4 positive).
+- **Financial:** 2.1 net debt/EBITDA ≤ sector median of *net* debt/EBITDA × 1.25
+  (median computed in `rule_engine.add_net_debt_ebitda_medians`, not from
+  `sector_statistics`, whose `debt_ebitda` is *gross*; net cash always passes),
+  2.2 interest coverage ≥ 5× (no debt → pass; debt but no interest figure →
+  NULL), 2.3 FCF consistency (3-of-4 positive).
 - **Valuation:** 3.1 FCF yield ≥ sector median, 3.2 EV/EBITDA ≤ sector median ×
   1.25, **3.3 margin-of-safety vs DCF — DEFERRED**.
 - **Trajectory:** 4.1 revenue CAGR ≥ sector median, 4.2 capital-return
@@ -311,6 +315,26 @@ still run the standard rules (TODO: REIT-specific P/FFO/AFFO/NAV rules later).
   `shares_outstanding`.
 - N/A is three-valued: a rule returns True/False/None; None covers both
   sector-exemption and missing data (the engine tallies which, per rule).
+
+### Snapshot calculation rules (`fundamentals.py`, audited 2026-12-01)
+Check them with `python3 audit_fundamentals.py` (read-only; `--skip-reference` for
+the Supabase-only checks).
+- **TTM = exactly 4 quarters**: the 4 most recent non-null quarters within the
+  latest 5 periods, else NULL. yfinance sometimes leaves one recent quarter blank
+  (AMZN, ABT, BAC…); summing only 3 understated TTM by ~25%.
+- **Row-name fallbacks are per value** (`_val`): a variant row can exist but be
+  NaN for a given period (DUK "Common Stock Dividend Paid").
+- **Cash = cash + short-term investments** (preferred row), the basis for
+  `net_debt`, EV and ROIC invested capital.
+- **`interest_expense`** never falls back to "Net Interest Income" directly (a
+  bank revenue line); it uses −NII only when NII < 0.
+- **Equity ≤ 0 → `roe`, `pb_ratio` NULL**; invested capital ≤ 0 → `roic` NULL;
+  net income ≤ 0 → `fcf_conversion` NULL.
+- **`dividend_yield` = dividendRate / price × 100** (percent); yfinance's
+  `info["dividendYield"]` mixes decimal and percent units across tickers.
+- Known definitional gaps vs Yahoo's own `.info`: Yahoo's `freeCashflow` is
+  *levered* FCF (not OCF − capex), and `EBITDA` is reported (incl. one-offs like
+  JNJ's 2026-Q3 litigation charge), not normalised — diffs there are expected.
 
 **Dashboard:** the "🎯 Rules Filter" tab (tab 8) reads `rule_results` via the
 anon key. Migration 010 includes the RLS anon-SELECT policy + grant (same gotcha

@@ -92,7 +92,7 @@ WATCHLIST_THRESHOLD = 0.80
 # Snapshot columns the rules read (besides ticker).
 SNAPSHOT_COLS = [
     "roic", "operating_income_ttm", "interest_expense_ttm", "ebitda_ttm",
-    "net_debt", "fcf_yield", "ev_ebitda", "revenue_cagr_3yr",
+    "net_debt", "total_debt", "fcf_yield", "ev_ebitda", "revenue_cagr_3yr",
 ]
 
 
@@ -182,6 +182,22 @@ def _fcf(r: dict) -> Optional[float]:
     return None
 
 
+def add_net_debt_ebitda_medians(snaps: dict[str, dict],
+                                medians: dict[str, dict[str, float]]) -> None:
+    """Rule 2.1 compares NET debt/EBITDA, so its threshold must be the sector
+    median of NET debt/EBITDA too (sector_statistics only has gross
+    debt_ebitda). Computed here from the snapshots (EBITDA > 0; net-cash
+    companies included as negatives) and stored as medians[sector]['net_debt_ebitda']."""
+    by_sector: dict[str, list[float]] = defaultdict(list)
+    for s in snaps.values():
+        nd, eb = s.get("net_debt"), s.get("ebitda_ttm")
+        if nd is not None and eb is not None and eb > 0:
+            by_sector[s["sector"]].append(nd / eb)
+    for sector, vals in by_sector.items():
+        if vals:
+            medians.setdefault(sector, {})["net_debt_ebitda"] = float(pd.Series(vals).median())
+
+
 def load_sector_medians() -> dict[str, dict[str, float]]:
     """Latest sector_statistics medians as {sector: {metric_name: median}}."""
     rows = fetch_all("sector_statistics", "sector,metric_name,median,calculated_at")
@@ -221,14 +237,19 @@ class Ctx:
 def _annual_or_ttm(annual_vals: list, quarterly_vals: list, n: int = 4) -> list[float]:
     """Up to n yearly figures, newest first. Prefer >=n annual values; otherwise
     build rolling 4-quarter TTM sums from quarterly data."""
-    a = [v for v in annual_vals if v is not None]
-    if len(a) >= n:
-        return a[:n]
-    q = [v for v in quarterly_vals if v is not None]
-    if len(q) >= 4:
-        ttm = [sum(q[i:i + 4]) for i in range(0, len(q) - 3)]   # newest-first windows
-        return ttm[:n]
-    return a
+    # Contiguous periods only: dropping a None in the middle would silently
+    # compare non-adjacent years / glue non-adjacent quarters into a "TTM".
+    annual: list[float] = []                 # leading run of non-null years
+    for v in annual_vals[:n]:
+        if v is None:
+            break
+        annual.append(v)
+    if len(annual) >= n:
+        return annual
+    q = quarterly_vals
+    ttm = [sum(q[i:i + 4]) for i in range(0, len(q) - 3)
+           if all(v is not None for v in q[i:i + 4])][:n]
+    return ttm if len(ttm) > len(annual) else annual
 
 
 def _consistency(series: list[float], need: int = 3) -> Optional[bool]:
@@ -314,22 +335,31 @@ def rule_1_4(c: Ctx) -> Optional[bool]:
 
 
 def rule_2_1(c: Ctx) -> Optional[bool]:
-    """Net debt / EBITDA <= sector median(debt_ebitda) x 1.25."""
+    """Net debt / EBITDA <= sector median(net debt / EBITDA) x 1.25.
+    (Previously compared against the GROSS debt_ebitda median — a looser bar
+    that passed ~48 extra companies.)"""
     nd, eb = c.snap.get("net_debt"), c.snap.get("ebitda_ttm")
     if nd is None or eb is None or eb <= 0:
         return None
-    med = c.median("debt_ebitda")
+    med = c.median("net_debt_ebitda")
     if med is None:
         return None
-    return (nd / eb) <= med * 1.25   # net cash (nd < 0) → ratio negative → passes
+    ratio = nd / eb
+    if ratio <= 0:
+        return True                   # net cash always passes
+    # If the sector median itself is net cash (<= 0), "x 1.25" would tighten
+    # the bar the wrong way; require net cash in that case.
+    return ratio <= med * 1.25 if med > 0 else False
 
 
 def rule_2_2(c: Ctx) -> Optional[bool]:
     """Interest coverage: operating_income_ttm / interest_expense_ttm >= 5.0.
-    No interest expense (None/0) → solvency not at risk → PASS."""
+    No debt → PASS. Debt but no interest figure (yfinance gap, e.g. AAPL, LLY)
+    → None (unknown), not an automatic pass."""
     ie = c.snap.get("interest_expense_ttm")
     if ie is None or abs(ie) == 0:
-        return True
+        debt = c.snap.get("total_debt")
+        return True if (debt is None or debt <= 0) else None
     oi = c.snap.get("operating_income_ttm")
     if oi is None:
         return None
@@ -468,6 +498,7 @@ def build_results(tickers: Optional[list[str]] = None) -> tuple[pd.DataFrame, di
     cf_q = _group_quarterly("cash_flows",
                             ["free_cash_flow", "operating_cash_flow", "capex"])
     medians = load_sector_medians()
+    add_net_debt_ebitda_medians(snaps, medians)
 
     universe = sorted(snaps)
     if tickers is not None:
