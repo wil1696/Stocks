@@ -129,17 +129,27 @@ def get_write_client():
 # ── Data fetching ─────────────────────────────────────────────────────────────
 @st.cache_data(ttl=3600)
 def load_data(ticker: str, start: str, end: str) -> pd.DataFrame:
-    res = (
-        get_client()
-        .table("stock_prices")
-        .select("date, open, high, low, close, volume")
-        .eq("ticker", ticker)
-        .gte("date", start)
-        .lte("date", end)
-        .order("date")
-        .execute()
-    )
-    df = pd.DataFrame(res.data)
+    # Paginate: PostgREST caps each response at 1000 rows, and 5Y of daily bars
+    # is ~1260 — without this the most recent ~year was silently dropped.
+    rows, offset = [], 0
+    while True:
+        batch = (
+            get_client()
+            .table("stock_prices")
+            .select("date, open, high, low, close, volume")
+            .eq("ticker", ticker)
+            .gte("date", start)
+            .lte("date", end)
+            .order("date")
+            .range(offset, offset + 999)
+            .execute()
+            .data
+        )
+        rows += batch
+        if len(batch) < 1000:
+            break
+        offset += 1000
+    df = pd.DataFrame(rows)
     if df.empty:
         return df
     df["date"]   = pd.to_datetime(df["date"])
