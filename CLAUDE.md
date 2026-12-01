@@ -329,6 +329,11 @@ as Stage 2a — new tables aren't exposed to `anon` by default).
 `python3 seed_universe.py` (re-syncs to the current S&P 500) or manually
 flip `companies.is_active` in Supabase.
 
-**Dashboard:** still surfaces a hardcoded 5 — `AAPL`, `GOOGL`, `MSFT`, `AMZN`,
-`TSLA` — in the `TICKERS` list at the top of `dashboard.py`. Expanding the
-dashboard to the full universe (with sector filtering / search) is Stage 2.
+**Dashboard:** the ticker selectors read the same universe (active rows of
+`companies`, via `load_ticker_universe()` in `dashboard.py`, shown as
+"TICKER — Company name" and searchable by typing). If the table is empty or
+unreachable it falls back to `FALLBACK_TICKERS` (AAPL, GOOGL, MSFT, AMZN, TSLA).
+
+**Tab rendering:** never call `st.stop()` inside a tab — Streamlit runs every
+tab's code top to bottom, so it would blank all later tabs. Use
+`with tab_section(tabN):` and `stop_tab()` instead, which only end the current tab.

@@ -1,4 +1,5 @@
 import os
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -29,7 +30,7 @@ st.set_page_config(
 )
 
 # ── Global constants ──────────────────────────────────────────────────────────
-TICKERS      = ["AAPL", "GOOGL", "MSFT", "AMZN", "TSLA"]
+FALLBACK_TICKERS = ["AAPL", "GOOGL", "MSFT", "AMZN", "TSLA"]
 PLOTLY_THEME = "plotly_dark"
 BG_COLOR     = "#0e1117"
 CARD_COLOR   = "#1a1d23"
@@ -75,6 +76,48 @@ st.markdown(f"""
 @st.cache_resource
 def get_client():
     return create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_ANON_KEY"])
+
+
+@st.cache_data(ttl=3600)
+def load_ticker_universe() -> dict[str, str]:
+    """
+    Active tickers from the `companies` table (the same source of truth the
+    data pipeline uses via universe.py), as {ticker: company name}.
+    Falls back to FALLBACK_TICKERS if the table is empty or unreachable.
+    """
+    try:
+        rows = (
+            get_client().table("companies")
+            .select("ticker, company_name, name")
+            .eq("is_active", True)
+            .order("ticker")
+            .limit(2000)
+            .execute()
+            .data
+        ) or []
+    except Exception:
+        rows = []
+    universe = {r["ticker"]: (r.get("company_name") or r.get("name") or "") for r in rows}
+    return universe or {t: "" for t in FALLBACK_TICKERS}
+
+
+class _TabStopped(Exception):
+    pass
+
+
+def stop_tab() -> None:
+    """Stop rendering the current tab only (st.stop() would halt every later tab)."""
+    raise _TabStopped
+
+
+@contextmanager
+def tab_section(tab):
+    """`with tab_section(tabN):` — like `with tabN:` but honours stop_tab()."""
+    with tab:
+        try:
+            yield
+        except _TabStopped:
+            pass
 
 
 @st.cache_resource
@@ -383,7 +426,14 @@ with st.sidebar:
     st.title("📈 Stock Dashboard")
     st.divider()
 
-    ticker = st.selectbox("Ticker", TICKERS)
+    TICKER_NAMES = load_ticker_universe()
+    TICKERS      = list(TICKER_NAMES)
+    ticker = st.selectbox(
+        "Ticker", TICKERS,
+        index=TICKERS.index("AAPL") if "AAPL" in TICKERS else 0,
+        format_func=lambda t: f"{t} — {TICKER_NAMES[t]}" if TICKER_NAMES.get(t) else t,
+    )
+    st.caption(f"{len(TICKERS)} tickers in universe")
 
     period = st.radio("Period", ["1M", "3M", "6M", "1Y", "2Y", "5Y"], index=3, horizontal=True)
     period_days = {"1M": 30, "3M": 90, "6M": 180, "1Y": 365, "2Y": 730, "5Y": 1825}
@@ -401,13 +451,10 @@ with st.sidebar:
 # ── Load & process main data ──────────────────────────────────────────────────
 df = load_data(ticker, str(start_dt), str(end_dt))
 
-if df.empty:
-    st.warning(f"No data found for **{ticker}** in the selected date range.")
-    st.stop()
-
-df = add_moving_averages(df)
-df = add_bollinger_bands(df)
-df = add_rsi(df)
+if not df.empty:
+    df = add_moving_averages(df)
+    df = add_bollinger_bands(df)
+    df = add_rsi(df)
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
 tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
@@ -420,7 +467,10 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 1 — CHART
 # ════════════════════════════════════════════════════════════════════════════════
-with tab1:
+with tab_section(tab1):
+    if df.empty:
+        st.warning(f"No price data found for **{ticker}** in the selected date range.")
+        stop_tab()
 
     # ── Stat cards ────────────────────────────────────────────────────────────
     latest = df.iloc[-1]
@@ -557,7 +607,7 @@ with tab2:
     selected = st.multiselect(
         "Select tickers to compare",
         TICKERS,
-        default=["AAPL", "MSFT"],
+        default=["AAPL", "MSFT"] if {"AAPL", "MSFT"} <= set(TICKERS) else TICKERS[:2],
     )
 
     if len(selected) < 2:
@@ -615,7 +665,7 @@ with tab2:
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 3 — FUNDAMENTALS
 # ════════════════════════════════════════════════════════════════════════════════
-with tab3:
+with tab_section(tab3):
 
     snap        = load_snapshot(ticker)
     df_income   = load_income_stmts(ticker)
@@ -623,7 +673,7 @@ with tab3:
 
     if not snap:
         st.warning(f"No fundamentals data found for **{ticker}**. Run `save_fundamentals.py` first.")
-        st.stop()
+        stop_tab()
 
     # ── Valuation multiples ───────────────────────────────────────────────────
     st.subheader("Valuation Multiples")
@@ -853,7 +903,7 @@ with tab3:
 # ════════════════════════════════════════════════════════════════════════════════
 # TAB 4 — VALUATION
 # ════════════════════════════════════════════════════════════════════════════════
-with tab4:
+with tab_section(tab4):
 
     snap_v       = load_snapshot(ticker)
     inc_annual   = load_annual_income(ticker)
@@ -863,7 +913,7 @@ with tab4:
 
     if not snap_v:
         st.warning(f"No fundamentals data for **{ticker}**. Run `save_fundamentals.py` first.")
-        st.stop()
+        stop_tab()
 
     current_price_v = snap_v.get("price") or 0.0
 
@@ -1167,7 +1217,10 @@ with tab5:
             st.caption("To edit an existing position, enter the same ticker with updated values.")
             pf1, pf2, pf3 = st.columns(3)
             with pf1:
-                h_ticker = st.selectbox("Ticker", TICKERS)
+                h_ticker = st.selectbox(
+                    "Ticker", TICKERS,
+                    index=TICKERS.index(ticker) if ticker in TICKERS else 0,
+                )
             with pf2:
                 h_shares = st.number_input("Number of Shares", min_value=0.001,
                                            step=1.0, format="%.3f")
