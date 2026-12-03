@@ -5,11 +5,24 @@ on:
     - cron: "30 21 * * 1-5"   # 21:30 UTC Mon–Fri = 5:30 PM ET (after market close)
   workflow_dispatch:           # manual trigger: gh workflow run refresh.yml
 
+# Never run two refreshes at once (e.g. a manual run overlapping the schedule).
+concurrency:
+  group: daily-refresh
+  cancel-in-progress: false
+
+# actions: write lets the keepalive step re-enable this workflow.
+permissions:
+  contents: read
+  actions: write
+
 jobs:
   refresh:
     name: Refresh stock data
     runs-on: ubuntu-latest
-    timeout-minutes: 15        # kills hung yfinance requests
+    # ~903 tickers (S&P 500 + 400) at ~4-5s each ≈ 65-75 min for prices +
+    # fundamentals, plus stats/ranks/rules. 150 min leaves headroom; resume
+    # means a re-run the same day only processes what's missing.
+    timeout-minutes: 150
 
     steps:
       - uses: actions/checkout@v4
@@ -27,3 +40,12 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: python refresh_all.py
+
+      # GitHub disables scheduled workflows in public repos after 60 days with
+      # no repo activity (this one was auto-disabled in 2026-04). Re-enabling it
+      # through the API on every run resets that inactivity timer.
+      - name: Keep schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable refresh.yml --repo "${{ github.repository }}"
